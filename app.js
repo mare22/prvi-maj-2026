@@ -107,22 +107,22 @@ const DEFAULT_DATA = {
 };
 
 /* ---------- state ---------- */
-let state = load();
+let state = loadLocal();
+let _writeTimer = null;
+let _lastPushedV = state._v || 0;
 
-function load() {
+function loadLocal() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return clone(DEFAULT_DATA);
-    const saved = JSON.parse(raw);
-    // merge defaults so new fields survive
-    return deepMerge(clone(DEFAULT_DATA), saved);
+    return deepMerge(clone(DEFAULT_DATA), JSON.parse(raw));
   } catch (e) {
-    console.warn("load failed", e);
+    console.warn("loadLocal failed", e);
     return clone(DEFAULT_DATA);
   }
 }
-function save() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+function cacheLocal() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
 }
 function clone(x) { return JSON.parse(JSON.stringify(x)); }
 function deepMerge(base, over) {
@@ -131,6 +131,116 @@ function deepMerge(base, over) {
   const out = Array.isArray(base) ? [] : { ...base };
   for (const k in over) out[k] = (k in base) ? deepMerge(base[k], over[k]) : over[k];
   return out;
+}
+
+/* ---------- remote sync (JSONBin) ---------- */
+const CFG = window.PRVI_MAJ_CONFIG || {};
+const SYNC_ON = !!(CFG.jsonbin && CFG.jsonbin.binId && CFG.jsonbin.accessKey);
+
+function syncBadge(cls, label) {
+  const el = byId('sync-badge');
+  if (!el) return;
+  el.classList.remove('is-ok','is-busy','is-err','is-offline');
+  if (cls) el.classList.add(cls);
+  byId('sync-label').textContent = label;
+}
+
+async function remoteFetch() {
+  const r = await fetch(`${CFG.jsonbin.base}/${CFG.jsonbin.binId}/latest`, {
+    headers: { 'X-Access-Key': CFG.jsonbin.accessKey },
+    cache: 'no-store',
+  });
+  if (!r.ok) throw new Error('fetch ' + r.status);
+  const j = await r.json();
+  return j.record;
+}
+
+async function remotePush(data) {
+  const r = await fetch(`${CFG.jsonbin.base}/${CFG.jsonbin.binId}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Access-Key': CFG.jsonbin.accessKey,
+    },
+    body: JSON.stringify(data),
+  });
+  if (!r.ok) throw new Error('push ' + r.status);
+  return r.json();
+}
+
+function save() {
+  // bump version + timestamp, cache locally, schedule remote push
+  state._v = (state._v || 0) + 1;
+  state._updatedAt = new Date().toISOString();
+  cacheLocal();
+  if (!SYNC_ON) return;
+  clearTimeout(_writeTimer);
+  syncBadge('is-busy', 'Čuvam…');
+  _writeTimer = setTimeout(async () => {
+    _writeTimer = null;
+    try {
+      await remotePush(state);
+      _lastPushedV = state._v;
+      syncBadge('is-ok', 'Sinhrono');
+    } catch (e) {
+      console.warn('push failed', e);
+      syncBadge('is-err', 'Offline');
+    }
+  }, CFG.writeDebounceMs || 600);
+}
+
+function isUserTyping() {
+  const a = document.activeElement;
+  if (!a) return false;
+  if (a.isContentEditable) return true;
+  if (a.tagName === 'TEXTAREA') return true;
+  if (a.tagName === 'INPUT' && a.value && a.value.length > 0) return true;
+  return false;
+}
+
+async function pullAndMerge() {
+  if (!SYNC_ON) return;
+  try {
+    const remote = await remoteFetch();
+    if (!remote || typeof remote !== 'object') return;
+    const remoteV = remote._v || 0;
+    const localV = state._v || 0;
+    if (remoteV > localV && !_writeTimer) {
+      if (isUserTyping() || document.querySelector('dialog[open]')) {
+        setTimeout(pullAndMerge, 1500);
+        return;
+      }
+      state = deepMerge(clone(DEFAULT_DATA), remote);
+      _lastPushedV = state._v;
+      cacheLocal();
+      renderAll();
+      syncBadge('is-ok', 'Ažurirano');
+    } else {
+      syncBadge('is-ok', 'Sinhrono');
+    }
+  } catch (e) {
+    console.warn('[sync] pull failed', e);
+    syncBadge('is-err', 'Offline');
+  }
+}
+
+async function initSync() {
+  if (!SYNC_ON) { syncBadge('is-offline', 'Lokalno'); return; }
+  syncBadge('is-busy', 'Učitavam…');
+  try {
+    const remote = await remoteFetch();
+    if (remote && (remote._v || 0) >= (state._v || 0)) {
+      state = deepMerge(clone(DEFAULT_DATA), remote);
+      _lastPushedV = state._v || 0;
+      cacheLocal();
+      renderAll();
+    }
+    syncBadge('is-ok', 'Sinhrono');
+  } catch (e) {
+    console.warn('initial fetch failed', e);
+    syncBadge('is-err', 'Offline');
+  }
+  setInterval(pullAndMerge, CFG.pollMs || 15000);
 }
 
 /* ---------- countdown ---------- */
@@ -470,10 +580,12 @@ byId('import-file').addEventListener('change', async (e) => {
   }
 });
 byId('reset-btn').addEventListener('click', () => {
-  if (!confirm('Vraćamo na početno stanje? Sve tvoje izmene će nestati.')) return;
-  localStorage.removeItem(STORAGE_KEY);
+  if (!confirm('Vraćamo na početno stanje? Ovo menja stanje za SVE u ekipi.')) return;
+  const prevV = state._v || 0;
   state = clone(DEFAULT_DATA);
+  state._v = prevV; // save() will bump
   renderAll();
+  save();
 });
 
 /* ---------- render all ---------- */
@@ -491,3 +603,4 @@ byId('year').textContent = new Date().getFullYear();
 renderAll();
 updateCountdown();
 setInterval(updateCountdown, 1000);
+initSync();
