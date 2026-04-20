@@ -168,24 +168,40 @@ async function remotePush(data) {
   return r.json();
 }
 
+let _writing = false;
+let _pendingWrite = false;
+
+async function _doWrite() {
+  if (_writing) { _pendingWrite = true; return; }
+  _writing = true;
+  syncBadge('is-busy', 'Čuvam…');
+  try {
+    const snap = clone(state);
+    await remotePush(snap);
+    _lastPushedV = snap._v;
+    if (snap._v === state._v) syncBadge('is-ok', 'Sinhrono');
+  } catch (e) {
+    console.warn('push failed', e);
+    syncBadge('is-err', 'Offline');
+  } finally {
+    _writing = false;
+    if (_pendingWrite) {
+      _pendingWrite = false;
+      _doWrite();
+    }
+  }
+}
+
 function save() {
-  // bump version + timestamp, cache locally, schedule remote push
   state._v = (state._v || 0) + 1;
   state._updatedAt = new Date().toISOString();
   cacheLocal();
   if (!SYNC_ON) return;
   clearTimeout(_writeTimer);
   syncBadge('is-busy', 'Čuvam…');
-  _writeTimer = setTimeout(async () => {
+  _writeTimer = setTimeout(() => {
     _writeTimer = null;
-    try {
-      await remotePush(state);
-      _lastPushedV = state._v;
-      syncBadge('is-ok', 'Sinhrono');
-    } catch (e) {
-      console.warn('push failed', e);
-      syncBadge('is-err', 'Offline');
-    }
+    _doWrite();
   }, CFG.writeDebounceMs || 600);
 }
 
@@ -205,7 +221,7 @@ async function pullAndMerge() {
     if (!remote || typeof remote !== 'object') return;
     const remoteV = remote._v || 0;
     const localV = state._v || 0;
-    if (remoteV > localV && !_writeTimer) {
+    if (remoteV > localV && !_writeTimer && !_writing && !_pendingWrite && state._v <= _lastPushedV) {
       if (isUserTyping() || document.querySelector('dialog[open]')) {
         setTimeout(pullAndMerge, 1500);
         return;
